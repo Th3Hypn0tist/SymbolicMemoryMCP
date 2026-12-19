@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from fastapi import FastAPI, Request, HTTPException
-from pydantic import BaseModel, Field
+from dataclasses import dataclass
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from urllib.parse import unquote
+import argparse, json, sys
 import sqlite3
 import hashlib
 import datetime
 import re
 from typing import Optional, List, Dict, Tuple
 
-app = FastAPI()
 
 DB_PATH = "sm.db"
 PROTOCOL_VERSION = "2025-06-18"
@@ -48,19 +49,18 @@ def init_db() -> None:
     conn.close()
 
 
-init_db()
 
 
 # ----------------------------
 # MODELS
 # ----------------------------
-class SaveArgs(BaseModel):
-    symbol: str = Field(..., min_length=1, max_length=128)
-    text: str = Field(..., min_length=1)
-    cat: Optional[str] = Field(default=None, max_length=64)
-    subcat: Optional[str] = Field(default=None, max_length=128)  # dot-path
-    aliases: Optional[List[str]] = Field(default=None)
-
+@dataclass
+class SaveArgs:
+    symbol: str
+    text: str
+    cat: Optional[str] = None
+    subcat: Optional[str] = None
+    aliases: Optional[List[str]] = None
 
 # ----------------------------
 # HELPERS
@@ -259,86 +259,193 @@ def suggest_taxonomy(symbol: str, text: str, limit_rows: int = 2000, min_sim: fl
     }
 
 
-# ----------------------------
-# MCP ENDPOINT (single POST /mcp)
-# ----------------------------
-@app.post("/mcp")
-async def mcp(request: Request):
-    data = await request.json()
 
-    method = data.get("method")
-    params = data.get("params", {}) or {}
-    id_ = data.get("id")
+PREFIX = "MCP#:SM:"
+VERSION = "1.0.0"
 
-    # --- MCP INITIALIZE HANDSHAKE ---
-    if method == "initialize":
-        return {
-            "jsonrpc": "2.0",
-            "id": id_,
-            "result": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "serverInfo": {"name": "sm-mcp", "version": "0.1"},
-                "capabilities": {
-                    "resources": {},
-                    "tools": {},
-                },
-            },
-        }
+def key(symbol, root=False):
+    if not isinstance(symbol, str) or not symbol.startswith(PREFIX):
+        raise ValueError("Expected MCP#:SM: address")
+    value = symbol[len(PREFIX):]
+    if not value and root:
+        return value
+    if not value or len(value) > 512 or any(not part or any(ord(c)<32 for c in part) for part in value.split(":")):
+        raise ValueError("Invalid symbol")
+    return value
 
-    if method == "notifications/initialized":
-        return {"jsonrpc": "2.0", "id": id_, "result": None}
+def page(args):
+    offset, limit = args.get("offset", 0), args.get("limit", 100)
+    if type(offset) is not int or type(limit) is not int or offset < 0 or not 1 <= limit <= 1000:
+        raise ValueError("Invalid pagination")
+    return offset, limit
 
-    # --- TOOL: save text ---
-    if method == "tools/call":
-        name = params.get("name")
-        args = params.get("arguments", {})
+def memory_list(args):
+    parent = key(args.get("symbol", PREFIX), True)
+    offset, limit = page(args)
+    recursive = args.get("recursive", False)
+    if type(recursive) is not bool:
+        raise ValueError("Invalid recursive flag")
+    prefix = parent + ":" if parent else ""
+    with sqlite3.connect(DB_PATH) as conn:
+        rows = conn.execute("SELECT symbol FROM texts WHERE substr(symbol,1,?)=? ORDER BY symbol", (len(prefix), prefix))
+        entries = {}
+        for (symbol,) in rows:
+            tail = symbol[len(prefix):]
+            if not tail:
+                continue
+            parts = tail.split(":")
+            for n in (range(1,len(parts)+1) if recursive else (1,)):
+                name = ":".join(parts[:n])
+                item = entries.setdefault(name, {"name":name,"symbol":PREFIX+prefix+name,"has_content":False,"has_children":False})
+                item["has_content"] |= n == len(parts)
+                item["has_children"] |= n < len(parts)
+    items = sorted(entries.values(), key=lambda x:x["name"])
+    return {"symbol":PREFIX+parent,"entries":items[offset:offset+limit],"truncated":offset+limit<len(items),"next_offset":offset+limit if offset+limit<len(items) else None}
 
-        if name == "sm.texts.save":
-            parsed = SaveArgs(**args)
+def read_memory(symbol):
+    resolved = resolve_symbol(key(symbol))
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT body,hash FROM texts WHERE symbol=?", (resolved,)).fetchone()
+    if not row:
+        raise ValueError("NOT_FOUND")
+    return {"symbol":PREFIX+resolved,"text":row[0],"hash":row[1]}
 
-            # do the save
-            result = save_text(parsed)
+def call(name,args):
+    if not isinstance(args,dict):
+        raise ValueError("Invalid arguments")
+    if name == "memory_list":
+        return memory_list(args)
+    if name == "memory_read":
+        return read_memory(args.get("symbol"))
+    if name in ("memory_write","sm.texts.save"):
+        symbol = key(args.get("symbol")) if name == "memory_write" else args.get("symbol")
+        body = args.get("text")
+        if not isinstance(symbol,str) or not symbol or len(symbol)>512 or not isinstance(body,str):
+            raise ValueError("Invalid symbol or text")
+        if len(body.encode("utf-8")) > 2*1024*1024:
+            raise ValueError("Text too large")
+        cat, subcat, aliases = args.get("cat"),args.get("subcat"),args.get("aliases")
+        if any(v is not None and not isinstance(v,str) for v in (cat,subcat)) or (aliases is not None and (not isinstance(aliases,list) or not all(isinstance(a,str) for a in aliases))):
+            raise ValueError("Invalid metadata")
+        result = save_text(SaveArgs(symbol,body,cat,subcat,aliases))
+        if name == "memory_write":
+            result["symbol"] = PREFIX+symbol
+        return result
+    if name == "memory_edit":
+        current = read_memory(args.get("symbol"))
+        before, after = args.get("old_text"),args.get("new_text")
+        if not isinstance(before,str) or not before or not isinstance(after,str) or current["text"].count(before)!=1:
+            raise ValueError("Expected exactly one matching old_text")
+        body = current["text"].replace(before,after,1)
+        if len(body.encode("utf-8"))>2*1024*1024:
+            raise ValueError("Text too large")
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor=conn.execute("UPDATE texts SET body=?,hash=?,ts_updated=? WHERE symbol=? AND hash=?",(body,sha256_text(body),now_iso(),key(current["symbol"]),current["hash"]))
+            if cursor.rowcount!=1:
+                raise ValueError("CONFLICT")
+        return {"symbol":current["symbol"],"hash":sha256_text(body)}
+    if name == "memory_search":
+        query=args.get("query")
+        if not isinstance(query,str) or not query:
+            raise ValueError("Expected query")
+        offset,limit=page(args)
+        parent=key(args.get("symbol",PREFIX),True)
+        prefix=parent+":" if parent else ""
+        with sqlite3.connect(DB_PATH) as conn:
+            rows=conn.execute("SELECT symbol FROM texts WHERE (symbol=? OR substr(symbol,1,?)=?) AND (instr(symbol,?)>0 OR instr(body,?)>0) ORDER BY symbol LIMIT ? OFFSET ?",(parent,len(prefix),prefix,query,query,limit+1,offset)).fetchall()
+        return {"entries":[PREFIX+r[0] for r in rows[:limit]],"next_offset":offset+limit if len(rows)>limit else None}
+    raise ValueError("Unknown tool")
 
-            # suggestion logic (hint-only)
-            suggestions = None
-            if parsed.cat is None or parsed.subcat is None:
-                suggestions = suggest_taxonomy(parsed.symbol, parsed.text)
+def schema(name, required, optional=()):
+    props={k:{"type":"string"} for k in required}
+    for k,t in optional:
+        props[k]={"type":t}
+    return {"name":name,"description":name.replace("_"," ")+" using MCP#:SM: symbols","inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":False}}
 
-            if suggestions:
-                result["suggestions"] = suggestions
+PAGING=(("symbol","string"),("offset","integer"),("limit","integer"))
+TOOLS=[schema("memory_list",[],PAGING+(("recursive","boolean"),)),schema("memory_read",["symbol"]),schema("memory_write",["symbol","text"]),schema("memory_edit",["symbol","old_text","new_text"]),schema("memory_search",["query"],PAGING)]
 
-            return {"jsonrpc": "2.0", "id": id_, "result": result}
+def dispatch(data):
+    method=data.get("method")
+    params=data.get("params",{})
+    if not isinstance(params,dict):
+        raise ValueError("Invalid params")
+    if method=="initialize":
+        return {"protocolVersion":PROTOCOL_VERSION,"serverInfo":{"name":"sm-mcp","version":VERSION},"capabilities":{"tools":{},"resources":{}}}
+    if method in ("ping","notifications/initialized"):
+        return {}
+    if method=="tools/list":
+        return {"tools":TOOLS}
+    if method=="tools/call":
+        name=params.get("name")
+        try:
+            result=call(name,params.get("arguments",{}))
+            if name=="sm.texts.save":
+                return result
+            return {"content":[{"type":"text","text":json.dumps(result,ensure_ascii=False)}]}
+        except ValueError as exc:
+            return {"isError":True,"content":[{"type":"text","text":str(exc)}]}
+    if method=="resources/read":
+        uri=params.get("uri","")
+        base="resource://sm/v1/texts/"
+        if not isinstance(uri,str) or not uri.startswith(base):
+            raise ValueError("Invalid URI")
+        symbol=unquote(uri[len(base):])
+        result=read_memory(symbol if symbol.startswith(PREFIX) else PREFIX+symbol)
+        return {"contents":[{"uri":uri,"type":"text","text":result["text"]}]}
+    raise ValueError("Unknown method")
 
-    # --- RESOURCE READ ---
-    if method == "resources/read":
-        uri = params.get("uri")
-        if not isinstance(uri, str) or "://" not in uri:
-            raise HTTPException(400, "Invalid uri")
+class Handler(BaseHTTPRequestHandler):
+    timeout=10
+    def do_POST(self):
+        if self.path!="/mcp":
+            self.send_error(404)
+            return
+        if self.headers.get("Host","").split(":")[0] not in ("localhost","127.0.0.1") or self.headers.get("Origin") or self.headers.get("Transfer-Encoding"):
+            self.send_error(403)
+            return
+        try:
+            lengths=self.headers.get_all("Content-Length",[])
+            if len(lengths)!=1 or not 0<int(lengths[0])<=3*1024*1024:
+                raise ValueError("Invalid length")
+            raw=self.rfile.read(int(lengths[0]))
+            if len(raw)!=int(lengths[0]):
+                raise ValueError("Incomplete body")
+            data=json.loads(raw)
+            if not isinstance(data,dict):
+                raise ValueError("Invalid request")
+        except (ValueError,OSError):
+            self.send_error(400)
+            return
+        try:
+            result=dispatch(data)
+            response={"jsonrpc":"2.0","id":data.get("id"),"result":result}
+        except ValueError as exc:
+            response={"jsonrpc":"2.0","id":data.get("id"),"error":{"code":-32602,"message":str(exc)}}
+        except Exception:
+            response={"jsonrpc":"2.0","id":data.get("id"),"error":{"code":-32603,"message":"Internal error"}}
+        if "id" not in data:
+            self.send_response(202)
+            self.end_headers()
+            return
+        body=json.dumps(response,ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type","application/json")
+        self.send_header("Content-Length",str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-        # Our client uses: resource://sm/v1/texts/<symbol>
-        symbol = uri.split("/")[-1]
-        resolved = resolve_symbol(symbol)
-        if not resolved:
-            raise HTTPException(404, "Not found")
+def main():
+    global DB_PATH
+    parser=argparse.ArgumentParser()
+    parser.add_argument("database",nargs="?",default="sm.db")
+    parser.add_argument("port",nargs="?",type=int,default=9998)
+    args=parser.parse_args()
+    DB_PATH=args.database
+    init_db()
+    with HTTPServer(("127.0.0.1",args.port),Handler) as server:
+        print(f"SymbolicMemoryMCP {VERSION}: {args.port}",flush=True)
+        server.serve_forever()
 
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("SELECT body FROM texts WHERE symbol=?", (resolved,))
-        row = c.fetchone()
-        conn.close()
-
-        if not row:
-            raise HTTPException(404, "Not found")
-
-        body = row[0]
-        return {
-            "jsonrpc": "2.0",
-            "id": id_,
-            "result": {
-                "contents": [
-                    {"uri": uri, "type": "text", "text": body}
-                ]
-            },
-        }
-
-    raise HTTPException(400, f"Unknown method: {method}")
+if __name__=="__main__":
+    main()
