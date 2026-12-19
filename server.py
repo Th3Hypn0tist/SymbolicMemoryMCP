@@ -261,7 +261,7 @@ def suggest_taxonomy(symbol: str, text: str, limit_rows: int = 2000, min_sim: fl
 
 
 PREFIX = "MCP#:SM:"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 def key(symbol, root=False):
     if not isinstance(symbol, str) or not symbol.startswith(PREFIX):
@@ -341,9 +341,43 @@ def conditional_write(name, args):
     return {"symbol":PREFIX+symbol,"hash":h,"status":"created" if name == "memory_create" else "updated"}
 
 
+def create_session(args):
+    """Publish both exact-address session texts or neither."""
+    if set(args) != {"symbol","task","handover"}:
+        raise ValueError("Invalid arguments")
+    root=key(args["symbol"])
+    task, handover=args["task"],args["handover"]
+    if not all(isinstance(body,str) and len(body.encode("utf-8"))<=2*1024*1024
+               for body in (task,handover)):
+        raise ValueError("Invalid session text")
+    task_symbol=root+":task"
+    handover_symbol=root+":handover"
+    key(PREFIX+handover_symbol)
+    prefix=root+":"
+    conn=sqlite3.connect(DB_PATH)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM texts WHERE symbol=? OR substr(symbol,1,?)=? LIMIT 1",
+                            (root,len(prefix),prefix)).fetchone():
+                raise ValueError("ALREADY_EXISTS")
+            if conn.execute("SELECT 1 FROM aliases WHERE alias=? OR substr(alias,1,?)=? LIMIT 1",
+                            (root,len(prefix),prefix)).fetchone():
+                raise ValueError("ALIAS_NOT_ALLOWED")
+            ts=now_iso()
+            conn.executemany("INSERT INTO texts(symbol,body,hash,ts_created,ts_updated) VALUES (?,?,?,?,?)",
+                [(symbol,body,sha256_text(body),ts,ts) for symbol,body in
+                 ((task_symbol,task),(handover_symbol,handover))])
+    finally:
+        conn.close()
+    return {"symbol":PREFIX+root,"task":PREFIX+task_symbol,"handover":PREFIX+handover_symbol,"status":"created"}
+
+
 def call(name,args):
     if not isinstance(args,dict):
         raise ValueError("Invalid arguments")
+    if name == "memory_create_session":
+        return create_session(args)
     if name in ("memory_create", "memory_replace"):
         return conditional_write(name, args)
     if name == "memory_list":
@@ -396,7 +430,7 @@ def schema(name, required, optional=()):
     return {"name":name,"description":name.replace("_"," ")+" using MCP#:SM: symbols","inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":False}}
 
 PAGING=(("symbol","string"),("offset","integer"),("limit","integer"))
-TOOLS=[schema("memory_create",["symbol","text"]),schema("memory_replace",["symbol","text","expected_hash"]),schema("memory_list",[],PAGING+(("recursive","boolean"),)),schema("memory_read",["symbol"]),schema("memory_write",["symbol","text"]),schema("memory_edit",["symbol","old_text","new_text"]),schema("memory_search",["query"],PAGING)]
+TOOLS=[schema("memory_create_session",["symbol","task","handover"]),schema("memory_create",["symbol","text"]),schema("memory_replace",["symbol","text","expected_hash"]),schema("memory_list",[],PAGING+(("recursive","boolean"),)),schema("memory_read",["symbol"]),schema("memory_write",["symbol","text"]),schema("memory_edit",["symbol","old_text","new_text"]),schema("memory_search",["query"],PAGING)]
 
 def dispatch(data):
     method=data.get("method")
