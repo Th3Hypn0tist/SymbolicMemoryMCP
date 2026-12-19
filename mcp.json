@@ -1,0 +1,17 @@
+{
+  "manifest_version": "1.0.0",
+  "id": "SM",
+  "name": "SymbolicMemoryMCP",
+  "version": "1.0.0",
+  "entrypoint": "server.py",
+  "runtime": "python3",
+  "dependencies": [],
+  "default_port": 9998,
+  "arguments": [
+    {
+      "name": "database",
+      "type": "path",
+      "required": true
+    }
+  ]
+}
