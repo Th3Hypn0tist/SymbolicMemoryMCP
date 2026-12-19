@@ -261,7 +261,7 @@ def suggest_taxonomy(symbol: str, text: str, limit_rows: int = 2000, min_sim: fl
 
 
 PREFIX = "MCP#:SM:"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 def key(symbol, root=False):
     if not isinstance(symbol, str) or not symbol.startswith(PREFIX):
@@ -310,9 +310,42 @@ def read_memory(symbol):
         raise ValueError("NOT_FOUND")
     return {"symbol":PREFIX+resolved,"text":row[0],"hash":row[1]}
 
+def conditional_write(name, args):
+    required = {"symbol", "text"} | ({"expected_hash"} if name == "memory_replace" else set())
+    if set(args) != required:
+        raise ValueError("Invalid arguments")
+    symbol = key(args["symbol"])
+    body = args["text"]
+    if not isinstance(body, str) or len(body.encode("utf-8")) > 2*1024*1024:
+        raise ValueError("Invalid text")
+    expected = args.get("expected_hash")
+    if name == "memory_replace" and (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)):
+        raise ValueError("Invalid expected_hash")
+    h, ts = sha256_text(body), now_iso()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM aliases WHERE alias=?", (symbol,)).fetchone():
+                raise ValueError("ALIAS_NOT_ALLOWED")
+            if name == "memory_create":
+                cursor = conn.execute("INSERT INTO texts(symbol,body,hash,ts_created,ts_updated) VALUES (?,?,?,?,?) ON CONFLICT(symbol) DO NOTHING", (symbol,body,h,ts,ts))
+                if cursor.rowcount != 1:
+                    raise ValueError("ALREADY_EXISTS")
+            else:
+                cursor = conn.execute("UPDATE texts SET body=?,hash=?,ts_updated=? WHERE symbol=? AND hash=?", (body,h,ts,symbol,expected))
+                if cursor.rowcount != 1:
+                    raise ValueError("CONFLICT")
+    finally:
+        conn.close()
+    return {"symbol":PREFIX+symbol,"hash":h,"status":"created" if name == "memory_create" else "updated"}
+
+
 def call(name,args):
     if not isinstance(args,dict):
         raise ValueError("Invalid arguments")
+    if name in ("memory_create", "memory_replace"):
+        return conditional_write(name, args)
     if name == "memory_list":
         return memory_list(args)
     if name == "memory_read":
@@ -363,7 +396,7 @@ def schema(name, required, optional=()):
     return {"name":name,"description":name.replace("_"," ")+" using MCP#:SM: symbols","inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":False}}
 
 PAGING=(("symbol","string"),("offset","integer"),("limit","integer"))
-TOOLS=[schema("memory_list",[],PAGING+(("recursive","boolean"),)),schema("memory_read",["symbol"]),schema("memory_write",["symbol","text"]),schema("memory_edit",["symbol","old_text","new_text"]),schema("memory_search",["query"],PAGING)]
+TOOLS=[schema("memory_create",["symbol","text"]),schema("memory_replace",["symbol","text","expected_hash"]),schema("memory_list",[],PAGING+(("recursive","boolean"),)),schema("memory_read",["symbol"]),schema("memory_write",["symbol","text"]),schema("memory_edit",["symbol","old_text","new_text"]),schema("memory_search",["query"],PAGING)]
 
 def dispatch(data):
     method=data.get("method")
